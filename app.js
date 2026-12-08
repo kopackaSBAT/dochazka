@@ -21,7 +21,7 @@ const tm=s=>{const[a,b]=String(s||'0:0').split(':').map(Number);return a*60+b};
 const fh=h=>(Math.round(h*100)/100).toLocaleString('cs-CZ')+' h';
 const fsg=h=>(h>0?'+':'')+fh(h);
 const dm=s=>pd(s).getDate()+'. '+(pd(s).getMonth()+1)+'.';
-const TIMES=[];for(let m=4*60;m<24*60;m+=15)TIMES.push(pad(Math.floor(m/60))+':'+pad(m%60));
+const TIMES=[];for(let m=4*60;m<24*60;m+=30)TIMES.push(pad(Math.floor(m/60))+':'+pad(m%60));
 
 /* svátky ČR */
 const hcache={};
@@ -56,7 +56,7 @@ S.log=S.log||[];
 let pca=null,account=null;
 async function authInit(){
  if(MOCK){account={username:(QS.get('as')||'kopacka')+'@123sbat.onmicrosoft.com'};return}
- pca=new msal.PublicClientApplication({auth:{clientId:CFG.clientId,authority:'https://login.microsoftonline.com/'+CFG.tenant,redirectUri:location.origin+location.pathname},cache:{cacheLocation:'localStorage'}});
+ pca=new msal.PublicClientApplication({auth:{clientId:CFG.clientId,authority:'https://login.microsoftonline.com/'+CFG.tenant,redirectUri:location.origin+location.pathname},cache:{cacheLocation:'localStorage',storeAuthStateInCookie:false}});
  await pca.initialize();
  const r=await pca.handleRedirectPromise();
  account=r?.account||pca.getAllAccounts()[0]||null;
@@ -64,7 +64,7 @@ async function authInit(){
 async function token(){
  if(MOCK)return 'mock';
  try{return (await pca.acquireTokenSilent({scopes:CFG.scopes,account})).accessToken}
- catch(e){if(e instanceof msal.InteractionRequiredAuthError){await pca.acquireTokenRedirect({scopes:CFG.scopes,account});return new Promise(()=>{})}throw e}
+ catch(e){if(e instanceof msal.InteractionRequiredAuthError){await pca.acquireTokenRedirect({scopes:CFG.scopes,account,loginHint:account?.username});return new Promise(()=>{})}throw e}
 }
 const upn=()=>(account?.username||'').toLowerCase();
 
@@ -108,10 +108,33 @@ async function loadCfg(){
  const it=await gAll(LB('cfg')+'?expand=fields(select=Klic,JsonData)&$top=200');
  for(const i of it){const k=i.fields?.Klic;if(!CFGKEYS.includes(k))continue;if(Q.some(o=>o.t==='cfg'&&o.key===k))continue;try{S[k]=JSON.parse(i.fields.JsonData)}catch(e){}cfgItems[k]=i.id}
 }
+const normT=t=>{const m=String(t||'').trim().match(/^(\d{1,2})[:.](\d{2})$/);return m?pad(+m[1])+':'+m[2]:''};
+function fromFields(i){
+ const f=i.fields||{};let e={};try{e=JSON.parse(f.JsonData||'{}')}catch(_){e={}}
+ const byName=(arr,n)=>{const v=String(n??'').trim().toLowerCase();return v?S[arr].find(x=>x.name.trim().toLowerCase()===v)?.id:undefined};
+ const typ=Object.keys(TYPES).find(k=>TYPES[k].l.toLowerCase()===String(f.Typ||'').trim().toLowerCase())||e.type||'work';
+ e.id=e.id||f.ZaznamId||('sp'+i.id);e.type=typ;
+ if(f.Datum&&/^\d{4}-\d{2}-\d{2}$/.test(String(f.Datum).trim()))e.date=String(f.Datum).trim();
+ e.personId=byName('people',f.Pracovnik)||e.personId;
+ if(typ==='work'){
+  e.placeId=byName('places',f.Misto)||e.placeId||'';
+  e.firmId=byName('firms',f.Firma)||e.firmId||S.firms.find(x=>x.name==='SBAT')?.id||'';
+  e.actId=f.Cinnost?(byName('acts',f.Cinnost)||e.actId||''):'';
+  e.carId=f.Auto?(byName('cars',f.Auto)||e.carId||''):'';
+  e.from=normT(f.Od)||e.from||'07:00';e.to=normT(f.Do)||e.to||'15:30';
+  e.brk=f.PauzaMin!=null&&f.PauzaMin!==''?+f.PauzaMin:(+e.brk||0);
+  e.drove=!!(e.carId&&(f.Ridil===true||f.Ridil==='true'||f.Ridil===1||f.Ridil==='Ano'));
+  if(f.Domov!=null)e.home=f.Domov===true||f.Domov==='true'||f.Domov===1||f.Domov==='Ano';
+ }else{e.hours=+String(f.Hodiny??'').replace(',','.')||+e.hours||8}
+ e.note=f.Poznamka??e.note??'';e.hours=calcH(e);
+ e.changedAt=e.changedAt||Date.parse(i.lastModifiedDateTime)||Date.now();
+ if(!e.date||!e.personId)return null;
+ return e;
+}
 async function loadMonth(m){
- const it=await gAll(LB('ent')+`?expand=fields(select=JsonData,Mesic)&$filter=fields/Mesic eq '${m}'&$top=999`,PREFER);
+ const it=await gAll(LB('ent')+`?expand=fields(select=JsonData,Mesic,Datum,Pracovnik,Typ,Misto,Firma,Cinnost,Poznamka,Od,Do,PauzaMin,Hodiny,Auto,Ridil,ZaznamId,Domov)&$filter=fields/Mesic eq '${m}'&$top=999`,PREFER);
  const pend=new Set(Q.filter(o=>o.t==='ent').map(o=>o.id));
- const got=[];for(const i of it){try{const e=JSON.parse(i.fields.JsonData);e.sp=i.id;spMap[e.id]=i.id;if(!pend.has(e.id))got.push(e)}catch(er){}}
+ const got=[];for(const i of it){const e=fromFields(i);if(!e)continue;e.sp=i.id;spMap[e.id]=i.id;if(!pend.has(e.id))got.push(e)}
  S.entries=S.entries.filter(e=>!e.date.startsWith(m)||pend.has(e.id)).concat(got);
  loaded[m]=Date.now();persist();
 }
@@ -131,7 +154,7 @@ async function flush(){
  catch(e){if(!e.status){netWait=true}else syncErr=e.message;console.warn(e)}
  finally{flushing=false;renderSync()}
 }
-function fieldsOf(e){const t=TYPES[e.type].l,w=e.type==='work';const{sp,...clean}=e;return{Title:`${nm('people',e.personId)} ${e.date} ${w?nm('places',e.placeId):t}`.slice(0,255),Mesic:e.date.slice(0,7),Datum:e.date,Pracovnik:nm('people',e.personId),Typ:t,Misto:w?nm('places',e.placeId):'',Firma:w?nm('firms',e.firmId):'',Cinnost:w?nm('acts',e.actId):'',Poznamka:e.note||'',Od:e.from||'',Do:e.to||'',PauzaMin:+e.brk||0,Hodiny:e.hours,Auto:w?nm('cars',e.carId):'',Ridil:!!(w&&e.drove),ZaznamId:e.id,Zmenil:nm('people',e.changedBy),JsonData:JSON.stringify(clean)}}
+function fieldsOf(e){const t=TYPES[e.type].l,w=e.type==='work';const{sp,...clean}=e;return{Title:`${nm('people',e.personId)} ${e.date} ${w?nm('places',e.placeId):t}`.slice(0,255),Mesic:e.date.slice(0,7),Datum:e.date,Pracovnik:nm('people',e.personId),Typ:t,Misto:w?nm('places',e.placeId):'',Firma:w?nm('firms',e.firmId):'',Cinnost:w?nm('acts',e.actId):'',Poznamka:e.note||'',Od:e.from||'',Do:e.to||'',PauzaMin:+e.brk||0,Hodiny:e.hours,Auto:w?nm('cars',e.carId):'',Ridil:!!(w&&e.drove),ZaznamId:e.id,Zmenil:nm('people',e.changedBy),JsonData:JSON.stringify(clean),...(hasHome?{Domov:!!(w&&e.home)}:{})}}
 async function runOp(op){
  if(op.t==='ent'){
   if(op.del){const sp=spMap[op.id];if(sp){try{await g('DELETE',LB('ent')+'/'+sp)}catch(er){if(er.status!==404)throw er}delete spMap[op.id]}return}
@@ -190,7 +213,7 @@ function entCard(e){
  const t=TYPES[e.type];
  if(e.type!=='work')return `<button class="ent abs" data-a="edit" data-v="${esc(e.id)}"><span class="t">${t.l}</span><span class="h">${fh(e.hours)}</span><span class="s">${esc(e.note)||(t.n?'započítává se do fondu':'nezapočítává se do odpracovaných hodin')}</span></button>`;
  const firm=nm('firms',e.firmId),car=e.carId?`${e.drove?'Řídil':'Jel'}: ${esc(nm('cars',e.carId))}`:'';
- return `<button class="ent" data-a="edit" data-v="${esc(e.id)}"><span class="t">${esc(nm('places',e.placeId))}${firm&&firm!=='SBAT'?` <span class="tag firm">${esc(firm)}</span>`:''}</span><span class="h">${fh(e.hours)}</span><span class="s">${esc(e.from)}–${esc(e.to)}${+e.brk?` · pauza ${+e.brk} min`:''}${car?' · '+car:''}</span><span class="s">${esc([nm('acts',e.actId),e.note].filter(Boolean).join(' – '))||'bez popisu'}</span></button>`;
+ return `<button class="ent" data-a="edit" data-v="${esc(e.id)}"><span class="t">${esc(nm('places',e.placeId))}${firm&&firm!=='SBAT'?` <span class="tag firm">${esc(firm)}</span>`:''}${e.home?' <span class="tag">z domova</span>':''}</span><span class="h">${fh(e.hours)}</span><span class="s">${esc(e.from)}–${esc(e.to)}${+e.brk?` · pauza ${+e.brk} min`:''}${car?' · '+car:''}</span><span class="s">${esc([nm('acts',e.actId),e.note].filter(Boolean).join(' – '))||'bez popisu'}</span></button>`;
 }
 function rDay(){
  const d=pd(cur),E_=entsOf(viewP,cur),tot=E_.reduce((a,e)=>a+e.hours,0),ed=canEdit(cur);
@@ -230,14 +253,15 @@ function rAdmin(){
 /* ====== formulář ====== */
 function openForm(e,type){
  if(e)F={...e,isNew:false,brkTouched:true};
- else{const last=S.entries.filter(x=>x.personId===viewP&&x.type==='work').sort((a,b)=>b.changedAt-a.changedAt)[0];F={id:uid(),personId:viewP,date:cur,type,placeId:last?.placeId||'',firmId:S.firms.find(f=>f.name==='SBAT')?.id||S.firms[0]?.id,actId:'',note:'',from:last?.from||'07:00',to:last?.to||'15:30',brk:0,carId:'',drove:false,hours:8,isNew:true,brkTouched:false};if(type==='work')F.brk=autoBrk()}
+ else{const last=S.entries.filter(x=>x.personId===viewP&&x.type==='work').sort((a,b)=>b.changedAt-a.changedAt)[0];F={id:uid(),personId:viewP,date:cur,type,placeId:last?.placeId||'',firmId:S.firms.find(f=>f.name==='SBAT')?.id||S.firms[0]?.id,actId:'',note:'',from:last?.from||'07:00',to:last?.to||'15:30',brk:0,carId:'',drove:false,hours:8,isNew:true,brkTouched:false,tplTo:last?.to||'15:30'};chainTimes();if(type==='work')F.brk=autoBrk()}
  rForm();$('sheet').classList.add('on');
 }
+function chainTimes(){const prev=S.entries.filter(e=>e.personId===F.personId&&e.date===F.date&&e.type==='work'&&e.id!==F.id).map(e=>e.to).sort().pop();if(!prev)return;const fm=tm(prev),tt=tm(F.tplTo);F.from=prev;F.to=tt>fm?F.tplTo:TIMES.find(t=>tm(t)>=fm+60)||F.tplTo}
 function autoBrk(){return (tm(F.to)-tm(F.from))/60>S.set.over?S.set.brk:0}
 const opts=(k,sel,blank)=>{const recent=k==='places'?[...new Set(S.entries.filter(x=>x.personId===viewP&&x.placeId).sort((a,b)=>b.changedAt-a.changedAt).map(x=>x.placeId))].slice(0,5).filter(id=>byId('places',id)?.active):[];const all=S[k].filter(x=>x.active||x.id===sel);const o=x=>`<option value="${esc(x.id)}"${x.id===sel?' selected':''}>${esc(x.name)}</option>`;return (blank?`<option value="">${blank}</option>`:'')+(recent.length?`<optgroup label="Naposledy">${recent.map(id=>o(byId('places',id))).join('')}</optgroup><optgroup label="Všechna místa">${all.map(o).join('')}</optgroup>`:all.map(o).join(''))};
 function rForm(){
  const w=F.type==='work';if(w)F.hours=calcH(F);
- const tsel=(k,v)=>`<select class="fi" id="${k}" data-c="${k}">${TIMES.map(t=>`<option${t===v?' selected':''}>${t}</option>`).join('')}</select>`;
+ const tsel=(k,v)=>`<select class="fi" id="${k}" data-c="${k}">${(TIMES.includes(v)?TIMES:[...TIMES,v].sort()).map(t=>`<option${t===v?' selected':''}>${t}</option>`).join('')}</select>`;
  $('panel').innerHTML=`<h3>${F.isNew?'Nový záznam':'Upravit záznam'}</h3>
  <div class="seg${w?'':' pink'}">${Object.entries(TYPES).map(([k,t])=>`<button class="${F.type===k?'on':''}" data-a="ftype" data-v="${k}">${t.l}</button>`).join('')}</div>
  <label class="f" for="fd">Datum</label><input class="fi" type="date" id="fd" value="${esc(F.date)}" data-c="fd">
@@ -246,7 +270,8 @@ function rForm(){
  <label class="f" for="fn">Popis / poznámka</label><input class="fi" id="fn" value="${esc(F.note)}" data-c="fn" placeholder="např. 4. NP, příprava rozvaděčů" autocomplete="off">
  <div class="in2"><div><label class="f" for="from">Od</label>${tsel('from',F.from)}</div><div><label class="f" for="to">Do</label>${tsel('to',F.to)}</div></div>
  <label class="f">Pauza</label><div class="seg">${[0,15,30,45,60].map(v=>`<button class="${+F.brk===v?'on':''}" data-a="fbrk" data-v="${v}">${v} min</button>`).join('')}</div>
- <div class="in2"><div><label class="f" for="fc">Auto</label><select class="fi" id="fc" data-c="fc">${opts('cars',F.carId,'— bez auta —')}</select></div><div><label class="f">&nbsp;</label><label class="sw"><input type="checkbox" data-c="fdr" ${F.drove?'checked':''} ${F.carId?'':'disabled'}> Řídil jsem</label></div></div>`
+ <div class="in2"><div><label class="f" for="fc">Auto</label><select class="fi" id="fc" data-c="fc">${opts('cars',F.carId,'— bez auta —')}</select></div><div><label class="f">&nbsp;</label><label class="sw"><input type="checkbox" data-c="fdr" ${F.drove?'checked':''} ${F.carId?'':'disabled'}> Řídil jsem</label></div></div>
+ <label class="sw" style="margin-top:6px"><input type="checkbox" data-c="fhome" ${F.home?'checked':''}> Z domova (home office)</label>`
  :`<label class="f">Hodin</label><div class="seg pink">${[8,6,4,2].map(v=>`<button class="${+F.hours===v?'on':''}" data-a="fhrs" data-v="${v}">${v===8?'celý den (8 h)':v+' h'}</button>`).join('')}</div><input class="fi" type="number" inputmode="decimal" step="0.5" min="0" max="24" value="${esc(F.hours)}" data-c="fh" aria-label="Počet hodin">
  <label class="f" for="fn">Poznámka</label><input class="fi" id="fn" value="${esc(F.note)}" data-c="fn" autocomplete="off">
  <p class="note">${TYPES[F.type].n?'Započítává se do odpracovaného fondu.':'Nezapočítává se do odpracovaných hodin, jen se eviduje.'}</p>`}
@@ -264,7 +289,7 @@ function setMe(id){me=id;viewP=id;pinFor=null;persist();ensureMonths([cur.slice(
 document.addEventListener('click',async ev=>{
  const b=ev.target.closest('[data-a]');if(!b){if(ev.target.id==='sheet')closeForm();return}
  const a=b.dataset.a,v=b.dataset.v;
- if(a==='signin'){pca.loginRedirect({scopes:CFG.scopes,prompt:'select_account'});return}
+ if(a==='signin'){pca.loginRedirect({scopes:CFG.scopes});return}
  if(a==='msout'){try{localStorage.removeItem(KEY)}catch(e){}if(MOCK){location.reload();return}pca.logoutRedirect({account});return}
  if(a==='retry'){start();return}
  if(a==='setup'){b.disabled=true;try{phase='boot';await setupLists();await afterConnect()}catch(e){phase='error';bootMsg='Zakládání seznamů selhalo: '+e.message;render()}return}
@@ -287,7 +312,7 @@ document.addEventListener('click',async ev=>{
  if(a==='fbrk'){F.brk=+v;F.brkTouched=true;rForm();return}
  if(a==='fhrs'){F.hours=+v;rForm();return}
  if(a==='fclose'){closeForm();return}
- if(a==='fsave'){const er=fErr();if(er){$('ferr').textContent=er;return}const{isNew,brkTouched,sp,...e}=F;if(e.type!=='work'){delete e.placeId;e.from='';e.to='';e.carId='';e.drove=false}e.hours=calcH(e);e.changedBy=me;e.changedAt=Date.now();const i=S.entries.findIndex(x=>x.id===e.id);if(i<0)S.entries.push(e);else S.entries[i]=e;saveEnt(e);log((isNew?'Nový: ':'Upraveno: ')+descr(e));cur=e.date;closeForm();render();toast(navigator.onLine?'Uloženo':'Uloženo v telefonu, odešle se po připojení');return}
+ if(a==='fsave'){const er=fErr();if(er){$('ferr').textContent=er;return}const{isNew,brkTouched,sp,...e}=F;if(e.type!=='work'){delete e.placeId;e.from='';e.to='';e.carId='';e.drove=false;e.home=false}e.hours=calcH(e);e.changedBy=me;e.changedAt=Date.now();const i=S.entries.findIndex(x=>x.id===e.id);if(i<0)S.entries.push(e);else S.entries[i]=e;saveEnt(e);log((isNew?'Nový: ':'Upraveno: ')+descr(e));cur=e.date;closeForm();render();toast(navigator.onLine?'Uloženo':'Uloženo v telefonu, odešle se po připojení');return}
  if(a==='fdel'){const old=byId('entries',F.id);S.entries=S.entries.filter(x=>x.id!==F.id);delEnt(old);log('Smazáno: '+descr(old));closeForm();render();toast('Smazáno',()=>{const{sp,...o}=old;S.entries.push(o);saveEnt(o);render()});return}
  if(a==='adm'){admTab=v;render();if(v==='log'&&ready&&navigator.onLine){try{const it=await gAll(LB('log')+'?expand=fields(select=Title,Kdo)&$top=999');remoteLog=it.map(i=>({t:Date.parse(i.createdDateTime),who:i.fields.Kdo||'',what:i.fields.Title||''})).sort((x,y)=>y.t-x.t);render()}catch(e){}}if(v==='prehled'||v==='uzaverka')ensureMonths([mk]);return}
  if(a==='reload'){loaded={};await loadCfg().catch(e=>syncErr=e.message);ensureMonths([mk,cur.slice(0,7)],true);toast('Načteno');return}
@@ -311,7 +336,9 @@ document.addEventListener('change',ev=>{
  if(!F)return;
  const map={fd:'date',fp:'placeId',ff:'firmId',fa:'actId',fn:'note',from:'from',to:'to',fc:'carId',fh:'hours'};
  if(c==='fdr'){F.drove=t.checked;return}
+ if(c==='fhome'){F.home=t.checked;return}
  if(map[c])F[map[c]]=c==='fh'?+t.value:t.value;
+ if(c==='fd'&&F.isNew&&F.type==='work'){chainTimes();if(!F.brkTouched)F.brk=autoBrk()}
  if(c==='fc'&&!F.carId)F.drove=false;
  if((c==='from'||c==='to')&&!F.brkTouched)F.brk=autoBrk();
  if(c==='fn')return;if(c==='fh'){$('fcalc').textContent=fh(F.hours);return}
@@ -323,8 +350,11 @@ addEventListener('offline',renderSync);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&ready){flush();loadCfg().then(()=>ensureMonths([cur.slice(0,7),mk],true)).catch(()=>{})}});
 
 /* ====== start ====== */
+let hasHome=false;
+async function ensureHomeCol(){try{const cols=await gAll(`/sites/${siteId}/lists/${listIds.ent}/columns?$select=id,name`);hasHome=cols.some(c=>c.name==='Domov');if(!hasHome&&upn()===CFG.admin){await g('POST',`/sites/${siteId}/lists/${listIds.ent}/columns`,{name:'Domov',boolean:{}});hasHome=true}}catch(e){console.warn('Domov',e)}}
 async function afterConnect(){
  bootMsg='Načítám data…';render();
+ await ensureHomeCol();
  await loadCfg();
  ready=true;phase='app';
  const mine=S.people.find(p=>p.active&&p.email&&p.email.toLowerCase()===upn());
@@ -360,7 +390,7 @@ function mockG(method,path,body){
  if(/^\/sites\/[^/]+:/.test(p))return done({id:'site1'});
  if(p==='/sites/site1/lists'&&method==='GET')return done({value:Object.entries(db.lists).map(([id,l])=>({id,displayName:l.name}))});
  if(p==='/sites/site1/lists'&&method==='POST'){const id='L'+db.n++;db.lists[id]={name:body.displayName,items:{}};return done({id})}
- let m=p.match(/^\/sites\/site1\/lists\/([^/]+)\/columns/);if(m)return done(method==='GET'?{value:[{id:'c1',name:'Mesic'}]}:{});
+ let m=p.match(/^\/sites\/site1\/lists\/([^/]+)\/columns/);if(m){const L=db.lists[m[1]];L.cols=L.cols||['Mesic'];if(method==='POST'&&body?.name)L.cols.push(body.name);return done(method==='GET'?{value:L.cols.map((n,i)=>({id:'c'+i,name:n}))}:{})}
  m=p.match(/^\/sites\/site1\/lists\/([^/]+)\/items(?:\/([^/]+))?(\/fields)?$/);
  if(m){const L=db.lists[m[1]];if(!L)return fail(404,'list');
   if(method==='GET'){let it=Object.entries(L.items).map(([id,x])=>({id,createdDateTime:x.created,fields:x.fields}));const f=q.get('$filter');if(f){const mm=f.match(/fields\/Mesic eq '([^']+)'/);if(mm)it=it.filter(i=>i.fields.Mesic===mm[1])}return done({value:it})}
